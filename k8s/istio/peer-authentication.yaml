@@ -1,0 +1,10 @@
+# mTLS obligatorio entre los pods del namespace ms-prestamos.
+# Con STRICT, el trafico sin certificado de la malla es rechazado.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: ms-prestamos
+spec:
+  mtls:
+    mode: STRICT
