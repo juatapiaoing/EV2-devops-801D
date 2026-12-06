@@ -1,26 +1,21 @@
 # ============================================================
-# CD - Despliegue versionado en Amazon ECS (Fargate)
-# Microservicios: backend1, backend2 y frontend (EP3 / Act 3.2)
+# CD - Despliegue en Kubernetes
 # ============================================================
-# Se ejecuta en cada push a main y manualmente desde Actions.
+# Parte cuando el CI termina en verde en main (o manualmente desde Actions).
+# No reconstruye: usa la imagen que el CI publico en Docker Hub para ese commit.
 #
-# A diferencia de la EP2, NO reconstruye las imagenes en el runner:
-# despliega las imagenes versionadas (<image_version>) almacenadas en
-# Amazon ECR hacia Amazon ECS (doy0101-ecs, Service Connect
-# microservices-demo), verifica frontend -> backend1/backend2 y
-# publica el tiempo de despliegue y errores en Amazon CloudWatch.
+#   aceptacion  cluster temporal (kind) + pruebas de aceptacion.
+#   produccion  produccion simulada en un cluster local, solo si la aceptacion
+#               pasa y el environment "produccion" lo permite.
 # ============================================================
-name: CD - Despliegue en AWS ECS
+name: CD - Despliegue en Kubernetes
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI - Build y pruebas"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
-    inputs:
-      image_version:
-        description: "Tag versionado en Amazon ECR (ej. 1.0.0)"
-        required: false
-        default: "1.0.0"
 
 permissions:
   contents: read
@@ -30,142 +25,108 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Desplegar microservicios versionados en Amazon ECS
+  aceptacion:
+    name: Pruebas de aceptacion en Kubernetes
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
-    environment: produccion
-
+    outputs:
+      imagen: ${{ steps.version.outputs.imagen }}
+      sha: ${{ steps.version.outputs.sha }}
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-      AWS_DEFAULT_REGION: us-east-1
-      ECS_CLUSTER: doy0101-ecs
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
 
     steps:
-      - name: Obtener el codigo
+      - name: Obtener el codigo del commit a desplegar
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
-      - name: Preparar version de imagen y cronometro
+      - name: Identificar la imagen del commit
+        id: version
         run: |
-          IMAGE_VERSION="${{ github.event.inputs.image_version }}"
-          if [ -z "${IMAGE_VERSION}" ]; then
-            IMAGE_VERSION="1.0.0"
-          fi
-          {
-            echo "IMAGE_VERSION=${IMAGE_VERSION}"
-            echo "GIT_SHA=${GITHUB_SHA}"
-            echo "DEPLOY_START=$(date +%s)"
-          } >> "$GITHUB_ENV"
+          echo "DEPLOY_START=$(date +%s)" >> "$GITHUB_ENV"
+          IMAGEN="${DOCKERHUB_USERNAME}/ms-prestamos:sha-${DEPLOY_SHA::7}"
+          docker pull "$IMAGEN"
+          echo "IMAGEN=$IMAGEN" >> "$GITHUB_ENV"
+          # La salida se entrega sin el usuario: GitHub descarta salidas que contienen secretos.
+          echo "imagen=ms-prestamos:sha-${DEPLOY_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "sha=${DEPLOY_SHA}" >> "$GITHUB_OUTPUT"
 
-      - name: Verificar sesion activa en AWS Academy
-        id: aws_check
+      - name: Crear el cluster temporal
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: aceptacion
+
+      - name: Desplegar
         run: |
-          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || ! aws sts get-caller-identity >/dev/null 2>&1; then
-            echo "active=false" >> "$GITHUB_OUTPUT"
-            echo "Sesion de AWS Academy no activa en los secretos del repositorio; se omite el despliegue remoto."
-            exit 0
-          fi
-          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          echo "active=true" >> "$GITHUB_OUTPUT"
-          echo "ACCOUNT_ID=${ACCOUNT_ID}" >> "$GITHUB_ENV"
-          echo "ECR_REGISTRY=${ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com" >> "$GITHUB_ENV"
-          echo "Cuenta AWS verificada: ${ACCOUNT_ID}"
+          kind load docker-image "$IMAGEN" --name aceptacion
+          bash scripts/desplegar-k8s.sh "$IMAGEN"
 
-      # Verifica que las 3 imagenes versionadas existan en Amazon ECR (sin reconstruir).
-      - name: Verificar imagenes versionadas en Amazon ECR
-        if: steps.aws_check.outputs.active == 'true'
+      - name: Pruebas de aceptacion
         run: |
-          for repo in backend1-service backend2-service frontend-service; do
-            aws ecr describe-images --repository-name "${repo}" --image-ids imageTag="${IMAGE_VERSION}" >/dev/null
-            echo "Imagen versionada verificada en ECR: ${ECR_REGISTRY}/${repo}:${IMAGE_VERSION}"
-          done
+          kubectl -n ms-prestamos port-forward service/ms-prestamos 9005:80 >/tmp/port-forward.log 2>&1 &
+          curl -sS --retry 15 --retry-delay 2 --retry-all-errors -o /dev/null http://localhost:9005/actuator/health
+          bash scripts/pruebas-aceptacion.sh http://localhost:9005
 
-      - name: Actualizar Task Definitions y desplegar en Amazon ECS (backends -> frontend)
-        if: steps.aws_check.outputs.active == 'true'
+      - name: Diagnostico si algo falla
+        if: failure()
         run: |
-          update_service() {
-            local svc="$1"
-            local repo="$2"
-            local img="${ECR_REGISTRY}/${repo}:${IMAGE_VERSION}"
-
-            aws ecs describe-task-definition --task-definition "${svc}" --query 'taskDefinition' > "td-${svc}.json"
-            python3 - <<PY
-          import json
-          with open('td-${svc}.json') as f:
-              td = json.load(f)
-          for k in ['taskDefinitionArn', 'revision', 'status', 'requiresAttributes', 'compatibilities', 'registeredAt', 'registeredBy']:
-              td.pop(k, None)
-          td['containerDefinitions'][0]['image'] = '${img}'
-          with open('td-${svc}-new.json', 'w') as f:
-              json.dump(td, f)
-          PY
-            local arn
-            arn=$(aws ecs register-task-definition --cli-input-json "file://td-${svc}-new.json" --query 'taskDefinition.taskDefinitionArn' --output text)
-            aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${svc}" --task-definition "${arn}" --force-new-deployment >/dev/null
-            echo "Actualizado ${svc} -> ${arn} (${img})"
-          }
-
-          # Orden obligatorio: backends primero, luego frontend
-          update_service backend1 backend1-service
-          update_service backend2 backend2-service
-          aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services backend1 backend2
-
-          update_service frontend frontend-service
-          aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services frontend
-
-      - name: Verificar comunicacion E2E (frontend -> backend1 y backend2)
-        if: steps.aws_check.outputs.active == 'true'
-        run: |
-          TASK_ARN=$(aws ecs list-tasks --cluster "${ECS_CLUSTER}" --service-name frontend --desired-status RUNNING --query 'taskArns[0]' --output text)
-          ENI_ID=$(aws ecs describe-tasks --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}" --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value | [0]" --output text)
-          PUBLIC_IP=$(aws ec2 describe-network-interfaces --network-interface-ids "${ENI_ID}" --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
-          echo "PUBLIC_IP=${PUBLIC_IP}" >> "$GITHUB_ENV"
-
-          # El frontend de demostracion solo publica HTTP; estas llamadas son
-          # de solo lectura y no transmiten credenciales ni datos privados.
-          SCHEME="http"
-          BASE_URL="${SCHEME}://${PUBLIC_IP}:5000"
-          echo "BASE_URL=${BASE_URL}" >> "$GITHUB_ENV" # NOSONAR
-
-          for i in $(seq 1 12); do
-            POSTS=$(curl -fsS -X POST "${BASE_URL}/show_posts" || true) # NOSONAR
-            USERS=$(curl -fsS -X POST "${BASE_URL}/show_users" || true) # NOSONAR
-            if [ -n "${POSTS}" ] && printf '%s\n' "${POSTS}" | grep -v "Failed to fetch" >/dev/null && \
-               [ -n "${USERS}" ] && printf '%s\n' "${USERS}" | grep -v "Failed to fetch" >/dev/null; then
-              echo "Prueba E2E exitosa en ${BASE_URL} (posts y users OK)" # NOSONAR
-              exit 0
-            fi
-            [ "$i" -eq 12 ] && { echo "El frontend no respondio correctamente en 60 s"; exit 1; }
-            sleep 5
-          done
+          kubectl -n ms-prestamos get pods
+          kubectl -n ms-prestamos logs deployment/ms-prestamos --tail=100
 
       - name: Publicar metricas de despliegue en Amazon CloudWatch
-        if: always() && steps.aws_check.outputs.active == 'true'
+        if: always()
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_DEFAULT_REGION: us-east-1
+          ESTADO: ${{ job.status }}
         run: |
-          DEPLOY_DURATION=$(( $(date +%s) - DEPLOY_START ))
-          DEPLOY_ERROR=0
-          if [ "${{ job.status }}" != "success" ]; then
-            DEPLOY_ERROR=1
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || ! aws sts get-caller-identity >/dev/null 2>&1; then
+            echo "Sesion de AWS Academy no activa; se omite el envio de metricas."
+            exit 0
           fi
-          echo "DEPLOY_DURATION=${DEPLOY_DURATION}" >> "$GITHUB_ENV"
-
+          ERROR=0
+          [ "$ESTADO" = "success" ] || ERROR=1
+          DURACION=$(( $(date +%s) - ${DEPLOY_START:-$(date +%s)} ))
           aws cloudwatch put-metric-data --namespace "DOY0101/CICD" --metric-data \
-            "MetricName=TiempoDespliegueSegundos,Dimensions=[{Name=Proyecto,Value=doy0101-microservicios}],Value=${DEPLOY_DURATION},Unit=Seconds" \
-            "MetricName=ErroresDespliegue,Dimensions=[{Name=Proyecto,Value=doy0101-microservicios}],Value=${DEPLOY_ERROR},Unit=Count"
-          echo "Metricas CD publicadas en CloudWatch: duracion=${DEPLOY_DURATION}s, errores=${DEPLOY_ERROR}."
+            "MetricName=TiempoDespliegueSegundos,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${DURACION},Unit=Seconds" \
+            "MetricName=ErroresDespliegue,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${ERROR},Unit=Count"
 
-      - name: Registrar trazabilidad en el resumen del run
+      - name: Registrar trazabilidad
         if: always()
         run: |
           {
-            echo "### Despliegue en Amazon ECS (doy0101-ecs)"
-            echo
-            echo "| Campo | Valor |"
-            echo "|---|---|"
-            echo "| Tag versionado ECR | \`${IMAGE_VERSION}\` |"
-            echo "| Commit | \`${GIT_SHA}\` |"
-            echo "| Servicios desplegados | \`backend1\`, \`backend2\`, \`frontend\` |"
-            echo "| Endpoint publico | \`${BASE_URL:-N/A}\` |"
-            echo "| Duracion despliegue | \`${DEPLOY_DURATION:-N/A}s\` |"
+            echo "### Aceptacion en Kubernetes"
+            echo "- Commit: \`${DEPLOY_SHA}\`"
+            echo "- Imagen: \`ms-prestamos:sha-${DEPLOY_SHA::7}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  produccion:
+    name: Desplegar en produccion simulada
+    needs: aceptacion
+    # Requiere un runner propio con acceso al cluster local. En un repositorio
+    # publico hay que encenderlo solo para desplegar.
+    if: vars.PRODUCCION_LOCAL == 'true'
+    runs-on: self-hosted
+    environment: produccion
+    steps:
+      - name: Obtener el codigo del commit a desplegar
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.aceptacion.outputs.sha }}
+
+      - name: Desplegar y verificar
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGEN: ${{ needs.aceptacion.outputs.imagen }}
+        run: |
+          bash scripts/desplegar-k8s.sh "${DOCKERHUB_USERNAME}/${IMAGEN}"
+          kubectl -n ms-prestamos port-forward service/ms-prestamos 19005:80 >port-forward.log 2>&1 &
+          PF=$!
+          trap 'kill $PF' EXIT
+          curl -sS --retry 15 --retry-delay 2 --retry-all-errors -o /dev/null http://localhost:19005/actuator/health
+          bash scripts/pruebas-aceptacion.sh http://localhost:19005
