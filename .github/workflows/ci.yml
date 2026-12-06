@@ -1,18 +1,18 @@
 # ============================================================
-# CI - Integracion continua de ms-prestamos
+# CI - Integracion continua (EP2 + observabilidad AWS EP3)
 # ============================================================
 # Se ejecuta en push a develop y main, y en cada pull request a develop o main.
 #
 #   build   compila, corre las pruebas (con el umbral de cobertura de JaCoCo),
-#           empaqueta el .jar y lo analiza en SonarQube Cloud.
-#   imagen  construye la imagen Docker; solo corre si build termino en verde.
+#           empaqueta el .jar, lo analiza en SonarQube Cloud y publica
+#           metricas de calidad (cobertura y fallos) en Amazon CloudWatch.
+#   imagen  ejecuta las pruebas dentro de un contenedor, construye la imagen
+#           y, en push a develop o main, la publica en Docker Hub.
 #
-# Dos bloqueos: cobertura bajo el umbral (JaCoCo) y Quality Gate en rojo
-# (SonarQube Cloud). Cualquiera deja el run en rojo y, por los rulesets de la
+# Bloqueos: un secreto en el historial (Gitleaks), cobertura bajo el umbral
+# (JaCoCo), Quality Gate en rojo (SonarQube Cloud) o una vulnerabilidad
+# critica con correccion en la imagen (Trivy). Cualquiera deja el run en rojo y, por los rulesets de la
 # rama, impide fusionar el pull request.
-#
-# Las pruebas usan H2 en memoria (perfil dev): el runner no necesita base de
-# datos ni ningun servicio externo.
 # ============================================================
 name: CI - Build y pruebas
 
@@ -32,9 +32,14 @@ jobs:
       - name: Obtener el codigo
         uses: actions/checkout@v4
         with:
-          # SonarQube necesita el historial completo para saber que lineas son
-          # nuevas en cada cambio.
           fetch-depth: 0
+
+      # Revisa todo el historial. Va en este job porque es un check obligatorio:
+      # un secreto en cualquier commit lo deja en rojo.
+      - name: Escanear secretos en el historial (Gitleaks)
+        run: >
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1
+          git /repo --redact --no-banner
 
       - name: Configurar JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -49,9 +54,6 @@ jobs:
       - name: Compilar, probar y empaquetar
         run: ./mvnw -B clean verify
 
-      # El plan gratuito de SonarQube Cloud analiza la rama principal y los pull
-      # requests. El scanner espera el veredicto del Quality Gate: si es rojo,
-      # este paso falla.
       - name: Analisis de calidad y seguridad (SonarQube Cloud)
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         env:
@@ -59,6 +61,75 @@ jobs:
         run: >
           ./mvnw -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar
           -Dsonar.qualitygate.wait=true
+
+      # Extrae cobertura JaCoCo y fallos de Surefire; si el laboratorio AWS esta
+      # activo en los secretos del repo, publica las metricas en CloudWatch (IE3).
+      - name: Publicar metricas de calidad en Amazon CloudWatch
+        if: always()
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          LINE_COV=$(python3 - <<'PY'
+          import xml.etree.ElementTree as ET, os
+          p = 'target/site/jacoco/jacoco.xml'
+          if not os.path.exists(p):
+              print('0')
+          else:
+              root = ET.parse(p).getroot()
+              c = next((x for x in root.findall('counter') if x.attrib['type'] == 'LINE'), None)
+              if c is not None:
+                  cov, mis = int(c.attrib['covered']), int(c.attrib['missed'])
+                  print(f'{(100.0 * cov / (cov + mis)):.2f}' if (cov + mis) else '0')
+              else:
+                  print('0')
+          PY
+          )
+          BRANCH_COV=$(python3 - <<'PY'
+          import xml.etree.ElementTree as ET, os
+          p = 'target/site/jacoco/jacoco.xml'
+          if not os.path.exists(p):
+              print('0')
+          else:
+              root = ET.parse(p).getroot()
+              c = next((x for x in root.findall('counter') if x.attrib['type'] == 'BRANCH'), None)
+              if c is not None:
+                  cov, mis = int(c.attrib['covered']), int(c.attrib['missed'])
+                  print(f'{(100.0 * cov / (cov + mis)):.2f}' if (cov + mis) else '0')
+              else:
+                  print('0')
+          PY
+          )
+          FAILURES=$(python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = 0
+          for f in glob.glob('target/surefire-reports/TEST-*.xml'):
+              r = ET.parse(f).getroot()
+              total += int(r.attrib.get('failures', 0)) + int(r.attrib.get('errors', 0))
+          print(total)
+          PY
+          )
+
+          {
+            echo "### Metricas de calidad (CI)"
+            echo "| Metrica | Valor |"
+            echo "|---|---|"
+            echo "| Cobertura de lineas (JaCoCo) | \`${LINE_COV}%\` |"
+            echo "| Cobertura de ramas (JaCoCo) | \`${BRANCH_COV}%\` |"
+            echo "| Pruebas fallidas (Surefire) | \`${FAILURES}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && aws sts get-caller-identity >/dev/null 2>&1; then
+            aws cloudwatch put-metric-data --namespace "DOY0101/CICD" --metric-data \
+              "MetricName=CoberturaLineasPct,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${LINE_COV},Unit=Percent" \
+              "MetricName=CoberturaRamasPct,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${BRANCH_COV},Unit=Percent" \
+              "MetricName=PruebasFallidas,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${FAILURES},Unit=Count"
+            echo "Metricas CI publicadas en Amazon CloudWatch (DOY0101/CICD)."
+          else
+            echo "Credenciales AWS no configuradas o sesion del Learner Lab expirada; se omite envio a CloudWatch."
+          fi
 
       - name: Publicar reportes de pruebas
         if: always()
@@ -92,5 +163,75 @@ jobs:
       - name: Obtener el codigo
         uses: actions/checkout@v4
 
-      - name: Construir la imagen
-        run: docker build -t ms-prestamos:ci .
+      - name: Validar plantilla de Dashboard CloudWatch
+        run: python3 -m json.tool infra/aws/cloudwatch-dashboard.json >/dev/null
+
+      - name: Construir la imagen de pruebas
+        run: docker build --target test -t ms-prestamos:test .
+
+      # Si una prueba falla o la cobertura queda bajo el umbral, el job se corta
+      # aqui y no se publica ninguna imagen.
+      - name: Ejecutar las pruebas dentro del contenedor
+        run: docker run --name pruebas ms-prestamos:test
+
+      - name: Copiar los reportes desde el contenedor
+        if: always()
+        run: docker cp pruebas:/build/target/surefire-reports reportes-contenedor || true
+
+      - name: Publicar reportes de pruebas del contenedor
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reportes-surefire-contenedor
+          path: reportes-contenedor/
+          retention-days: 7
+
+      - name: Construir la imagen final
+        run: |
+          VERSION=$(python3 -c "import xml.etree.ElementTree as E; print(E.parse('pom.xml').getroot().findtext('{http://maven.apache.org/POM/4.0.0}version'))")
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          docker build --build-arg VERSION="${VERSION}" --build-arg GIT_SHA="${GITHUB_SHA}" -t ms-prestamos:ci .
+
+      # Dependencias Java y paquetes del sistema dentro de la imagen final.
+      # Un hallazgo critico con correccion disponible corta el job antes de publicar.
+      - name: Escanear la imagen (Trivy)
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0
+          image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 ms-prestamos:ci
+
+      # Solo en push a develop o main. main publica la version y latest;
+      # develop publica develop. Ambas agregan la etiqueta del commit.
+      - name: Publicar la imagen en Docker Hub
+        if: github.event_name == 'push'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "${DOCKERHUB_USERNAME}" ] || [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "::error::Faltan los secretos DOCKERHUB_USERNAME y DOCKERHUB_TOKEN."
+            exit 1
+          fi
+          echo "${DOCKERHUB_TOKEN}" | docker login --username "${DOCKERHUB_USERNAME}" --password-stdin
+          REPO="${DOCKERHUB_USERNAME}/ms-prestamos"
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAGS="${VERSION} latest sha-${GITHUB_SHA::7}"
+          else
+            TAGS="develop sha-${GITHUB_SHA::7}"
+          fi
+          for TAG in ${TAGS}; do
+            docker tag ms-prestamos:ci "${REPO}:${TAG}"
+            docker push "${REPO}:${TAG}"
+            echo "- Publicada \`${REPO}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  # El despliegue parte solo en push a main y despues de publicar la imagen.
+  despliegue:
+    name: Despliegue continuo
+    needs: imagen
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/cd-deploy.yml
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
