@@ -6,8 +6,8 @@
 #   build   compila, corre las pruebas (con el umbral de cobertura de JaCoCo),
 #           empaqueta el .jar, lo analiza en SonarQube Cloud y publica
 #           metricas de calidad (cobertura y fallos) en Amazon CloudWatch.
-#   imagen  verifica las imagenes Docker y sincroniza/valida las imagenes
-#           versionadas de los microservicios en Amazon ECR.
+#   imagen  ejecuta las pruebas dentro de un contenedor, construye la imagen
+#           y, en push a develop o main, la publica en Docker Hub.
 #
 # Dos bloqueos: cobertura bajo el umbral (JaCoCo) y Quality Gate en rojo
 # (SonarQube Cloud). Cualquiera deja el run en rojo y, por los rulesets de la
@@ -115,9 +115,9 @@ jobs:
 
           if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && aws sts get-caller-identity >/dev/null 2>&1; then
             aws cloudwatch put-metric-data --namespace "DOY0101/CICD" --metric-data \
-              "MetricName=CoberturaLineasPct,Dimensions=[{Name=Proyecto,Value=doy0101-microservicios}],Value=${LINE_COV},Unit=Percent" \
-              "MetricName=CoberturaRamasPct,Dimensions=[{Name=Proyecto,Value=doy0101-microservicios}],Value=${BRANCH_COV},Unit=Percent" \
-              "MetricName=PruebasFallidas,Dimensions=[{Name=Proyecto,Value=doy0101-microservicios}],Value=${FAILURES},Unit=Count"
+              "MetricName=CoberturaLineasPct,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${LINE_COV},Unit=Percent" \
+              "MetricName=CoberturaRamasPct,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${BRANCH_COV},Unit=Percent" \
+              "MetricName=PruebasFallidas,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${FAILURES},Unit=Count"
             echo "Metricas CI publicadas en Amazon CloudWatch (DOY0101/CICD)."
           else
             echo "Credenciales AWS no configuradas o sesion del Learner Lab expirada; se omite envio a CloudWatch."
@@ -158,5 +158,53 @@ jobs:
       - name: Validar plantilla de Dashboard CloudWatch
         run: python3 -m json.tool infra/aws/cloudwatch-dashboard.json >/dev/null
 
-      - name: Construir la imagen local de verificacion
-        run: docker build -t ms-prestamos:ci .
+      - name: Construir la imagen de pruebas
+        run: docker build --target test -t ms-prestamos:test .
+
+      # Si una prueba falla o la cobertura queda bajo el umbral, el job se corta
+      # aqui y no se publica ninguna imagen.
+      - name: Ejecutar las pruebas dentro del contenedor
+        run: docker run --name pruebas ms-prestamos:test
+
+      - name: Copiar los reportes desde el contenedor
+        if: always()
+        run: docker cp pruebas:/build/target/surefire-reports reportes-contenedor || true
+
+      - name: Publicar reportes de pruebas del contenedor
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reportes-surefire-contenedor
+          path: reportes-contenedor/
+          retention-days: 7
+
+      - name: Construir la imagen final
+        run: |
+          VERSION=$(python3 -c "import xml.etree.ElementTree as E; print(E.parse('pom.xml').getroot().findtext('{http://maven.apache.org/POM/4.0.0}version'))")
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          docker build --build-arg VERSION="${VERSION}" --build-arg GIT_SHA="${GITHUB_SHA}" -t ms-prestamos:ci .
+
+      # Solo en push a develop o main. main publica la version y latest;
+      # develop publica develop. Ambas agregan la etiqueta del commit.
+      - name: Publicar la imagen en Docker Hub
+        if: github.event_name == 'push'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "${DOCKERHUB_USERNAME}" ] || [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "::error::Faltan los secretos DOCKERHUB_USERNAME y DOCKERHUB_TOKEN."
+            exit 1
+          fi
+          echo "${DOCKERHUB_TOKEN}" | docker login --username "${DOCKERHUB_USERNAME}" --password-stdin
+          REPO="${DOCKERHUB_USERNAME}/ms-prestamos"
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAGS="${VERSION} latest sha-${GITHUB_SHA::7}"
+          else
+            TAGS="develop sha-${GITHUB_SHA::7}"
+          fi
+          for TAG in ${TAGS}; do
+            docker tag ms-prestamos:ci "${REPO}:${TAG}"
+            docker push "${REPO}:${TAG}"
+            echo "- Publicada \`${REPO}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          done

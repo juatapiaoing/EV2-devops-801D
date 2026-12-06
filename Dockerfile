@@ -2,11 +2,15 @@
 # Imagen de ms-prestamos (multi-stage)
 # ============================================================
 # Etapa 1 (build):   compila el proyecto con el Maven Wrapper.
-# Etapa 2 (runtime): solo JRE 21 y el .jar, sin JDK, Maven ni codigo fuente.
+# Etapa 2 (test):    ejecuta las pruebas y el umbral de cobertura dentro del
+#                    contenedor. No forma parte de la imagen final.
+# Etapa 3 (runtime): solo JRE 21 y el .jar, sin JDK, Maven ni codigo fuente.
 #
-# Las pruebas NO se ejecutan aqui: las corre el job de CI antes de construir
-# la imagen.
+# Construir la imagen final no ejecuta las pruebas: el CI construye y corre
+# primero la etapa test, y solo publica la imagen si termina bien.
 #
+#   docker build --target test -t ms-prestamos:test .
+#   docker run --rm ms-prestamos:test
 #   docker build -t ms-prestamos .
 #   docker run --rm -p 9005:9005 ms-prestamos
 # ============================================================
@@ -24,7 +28,11 @@ RUN chmod +x mvnw && ./mvnw -B -q dependency:go-offline
 COPY src src
 RUN ./mvnw -B -q package -DskipTests
 
-# ── Etapa 2: runtime ─────────────────────────────────────────
+# ── Etapa 2: test ────────────────────────────────────────────
+FROM build AS test
+CMD ["./mvnw", "-B", "verify"]
+
+# ── Etapa 3: runtime ─────────────────────────────────────────
 FROM eclipse-temurin:21-jre-alpine
 
 # Version y commit quedan grabados en la imagen: permiten rastrear un
