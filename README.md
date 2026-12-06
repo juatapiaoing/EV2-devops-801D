@@ -1,7 +1,7 @@
 # ms-prestamos
 
 [![CI - Build y pruebas](https://github.com/juatapiaoing/EV1-despliegue-801D/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/juatapiaoing/EV1-despliegue-801D/actions/workflows/ci.yml)
-[![CD - Despliegue con Docker Compose](https://github.com/juatapiaoing/EV1-despliegue-801D/actions/workflows/cd-deploy.yml/badge.svg?branch=main)](https://github.com/juatapiaoing/EV1-despliegue-801D/actions/workflows/cd-deploy.yml)
+[![CD - Despliegue en Kubernetes](https://github.com/juatapiaoing/EV1-despliegue-801D/actions/workflows/cd-deploy.yml/badge.svg?branch=main)](https://github.com/juatapiaoing/EV1-despliegue-801D/actions/workflows/cd-deploy.yml)
 [![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=juatapiaoing_EV1-despliegue-801D&metric=alert_status)](https://sonarcloud.io/project/overview?id=juatapiaoing_EV1-despliegue-801D)
 [![Cobertura](https://sonarcloud.io/api/project_badges/measure?project=juatapiaoing_EV1-despliegue-801D&metric=coverage)](https://sonarcloud.io/project/overview?id=juatapiaoing_EV1-despliegue-801D)
 
@@ -60,7 +60,7 @@ no en la orquestación.
 | Componente | Versión | Rol |
 |---|---|---|
 | Java | 21 (LTS) | Lenguaje y runtime |
-| Spring Boot | 3.5.15 | Framework base |
+| Spring Boot | 4.0.10 | Framework base |
 | Spring Web | — | Controladores REST |
 | Spring Data JPA + Hibernate | — | Persistencia |
 | Spring HATEOAS | — | Enlaces de navegación (`_links`) |
@@ -68,7 +68,7 @@ no en la orquestación.
 | Bean Validation | — | Validación declarativa de los DTO |
 | MapStruct | 1.5.5.Final | Mapeo entidad ↔ DTO en tiempo de compilación |
 | Lombok | 1.18.44 | Reducción de boilerplate |
-| springdoc-openapi | 2.8.17 | Documentación Swagger UI |
+| springdoc-openapi | 3.0.3 | Documentación Swagger UI |
 | H2 | 2.3.232 | Base de datos en memoria (perfil `dev` y CI) |
 | MySQL | 8.4 | Base de datos del perfil `prod` (contenedor `db`) |
 | Maven Wrapper | 3.9.14 | Build reproducible sin instalar Maven |
@@ -732,7 +732,7 @@ Dos jobs encadenados:
 | Job | Pasos |
 |---|---|
 | `Compilar y probar (Java 21)` | checkout con historial completo → JDK 21 Temurin con caché de Maven → `./mvnw -B clean verify` (compila, corre las 53 pruebas y verifica el umbral de cobertura de JaCoCo) → análisis de SonarQube Cloud (solo en PR y en `main`) → publica como artefactos los reportes de Surefire, el de cobertura y el `.jar`. |
-| `Construir imagen Docker` | Se ejecuta solo si el anterior terminó en verde. Construye la imagen con `docker build`, de modo que un `Dockerfile` roto se detecta antes del merge. |
+| `Construir imagen Docker` | Se ejecuta solo si el anterior terminó en verde. Ejecuta las pruebas dentro de un contenedor (etapa `test` del `Dockerfile`) y construye la imagen final. En push a `develop` o `main` la publica en Docker Hub; requiere los secretos `DOCKERHUB_USERNAME` y `DOCKERHUB_TOKEN`. |
 
 **Bloqueos:** cualquiera de estos dos deja el run en rojo y, como el check
 `Compilar y probar (Java 21)` es obligatorio en los rulesets de `main` y `develop`,
@@ -744,35 +744,24 @@ impide fusionar el pull request:
 
 ### 13.3 Workflow de CD (`.github/workflows/cd-deploy.yml`)
 
-| Disparador | Rama | Propósito |
-|---|---|---|
-| `push` | `main` | Desplegar cada release y cada hotfix |
-| `workflow_dispatch` | cualquiera | Ejecutar el despliegue a mano |
+| Disparador | Propósito |
+|---|---|
+| `workflow_run` del CI en `main`, terminado en verde | Desplegar cada release y cada hotfix |
+| `workflow_dispatch` | Ejecutar el despliegue a mano |
 
-Pasos del job `Desplegar en el entorno simulado`:
-
-1. Calcula la **versión** (desde el `pom.xml`) y el **commit** que se despliegan.
-2. Genera credenciales nuevas para la base de datos (`openssl rand`) en un `.env`
-   que no se versiona.
-3. `docker compose up -d --build`: construye la imagen, etiquetada con el commit, y
-   levanta proxy, API y MySQL en el orden que marcan los healthchecks.
-4. Espera hasta 120 s a que `/actuator/health` responda `UP` a través del proxy.
-5. **Prueba de punta a punta:** registra un préstamo por el proxy y lo lee de
-   vuelta, lo que comprueba la cadena completa proxy → API → MySQL.
-6. Escribe en el resumen del run la versión, el commit y la imagen desplegados.
-7. Muestra los logs si algo falló y retira el entorno.
-
-El job declara `environment: produccion`, de modo que cada despliegue queda
-registrado en la pestaña *Deployments* del repositorio. Un `concurrency` evita dos
-despliegues simultáneos.
+1. `Pruebas de aceptacion en Kubernetes`: descarga de Docker Hub la imagen del
+   commit, crea un clúster temporal con kind, despliega los manifiestos de `k8s/`,
+   corre `scripts/pruebas-aceptacion.sh` y publica métricas en CloudWatch si la
+   sesión de AWS está activa.
+2. `Desplegar en produccion simulada`: depende del anterior, usa el environment
+   `produccion` y un runner propio. Solo corre si la variable del repositorio
+   `PRODUCCION_LOCAL` vale `true`.
 
 ### 13.4 Entorno cloud simulado
 
-El entorno de despliegue es la máquina virtual efímera de GitHub Actions
-(`ubuntu-latest`): ejecuta el mismo `compose.yaml` que se usaría en un servidor
-real, con las mismas imágenes, red interna, volumen y healthchecks. Al terminar se
-destruye, por lo que cada despliegue parte de un entorno limpio y es reproducible.
-El mismo stack se levanta en cualquier máquina con Docker siguiendo la sección 9.2.
+El entorno es un clúster de Kubernetes: temporal (kind) para la aceptación y local
+para la producción simulada. Los detalles y los comandos están en
+[k8s/README.md](k8s/README.md).
 
 ### 13.5 Seguridad: Dependabot y SonarQube Cloud
 
@@ -796,6 +785,8 @@ El mismo stack se levanta en cualquier máquina con Docker siguiendo la sección
 
 | Mecanismo | Qué garantiza | Dónde se aplica |
 |---|---|---|
+| Gitleaks sobre todo el historial | Que no se fusione código con secretos | Cada push y cada PR |
+| Trivy sobre la imagen final (críticas con corrección) | Que no se publique una imagen con vulnerabilidades críticas corregibles | Cada push y cada PR, antes de publicar |
 | 53 pruebas automatizadas (unitarias, de capa web, de repositorio y de integración) | Que los casos críticos del negocio y el contrato HTTP no se rompan | Cada push y cada PR |
 | Umbral de cobertura de JaCoCo (90 % líneas, 80 % ramas) | Que el código nuevo llegue con pruebas | `mvn verify` |
 | Quality Gate de SonarQube Cloud | Que no entren bugs, vulnerabilidades ni duplicación | PR y `main` |
