@@ -1,7 +1,8 @@
 # ============================================================
 # CD - Despliegue en Kubernetes
 # ============================================================
-# Parte cuando el CI termina en verde en main (o manualmente desde Actions).
+# Lo llama el CI en cada push a main, despues de publicar la imagen
+# (o se ejecuta manualmente desde Actions).
 # No reconstruye: usa la imagen que el CI publico en Docker Hub para ese commit.
 #
 #   aceptacion  cluster temporal (kind) + pruebas de aceptacion.
@@ -11,10 +12,16 @@
 name: CD - Despliegue en Kubernetes
 
 on:
-  workflow_run:
-    workflows: ["CI - Build y pruebas"]
-    types: [completed]
-    branches: [main]
+  workflow_call:
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+      AWS_SESSION_TOKEN:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -27,20 +34,16 @@ concurrency:
 jobs:
   aceptacion:
     name: Pruebas de aceptacion en Kubernetes
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     outputs:
       imagen: ${{ steps.version.outputs.imagen }}
-      sha: ${{ steps.version.outputs.sha }}
     env:
-      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      DEPLOY_SHA: ${{ github.sha }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
 
     steps:
       - name: Obtener el codigo del commit a desplegar
         uses: actions/checkout@v4
-        with:
-          ref: ${{ env.DEPLOY_SHA }}
 
       - name: Identificar la imagen del commit
         id: version
@@ -51,10 +54,9 @@ jobs:
           echo "IMAGEN=$IMAGEN" >> "$GITHUB_ENV"
           # La salida se entrega sin el usuario: GitHub descarta salidas que contienen secretos.
           echo "imagen=ms-prestamos:sha-${DEPLOY_SHA::7}" >> "$GITHUB_OUTPUT"
-          echo "sha=${DEPLOY_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Crear el cluster temporal
-        uses: helm/kind-action@v1
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
           cluster_name: aceptacion
 
@@ -115,8 +117,6 @@ jobs:
     steps:
       - name: Obtener el codigo del commit a desplegar
         uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.aceptacion.outputs.sha }}
 
       - name: Desplegar y verificar
         shell: bash

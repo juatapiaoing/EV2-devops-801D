@@ -28,7 +28,8 @@ la primera vez. No se guarda ninguna clave en el repositorio.
 
 ## Pipeline
 
-`.github/workflows/cd-deploy.yml` parte cuando el CI termina bien en `main`:
+`.github/workflows/cd-deploy.yml` lo llama el CI en cada push a `main`, despues de
+publicar la imagen:
 
 1. `aceptacion`: despliega la imagen del commit en un cluster temporal (kind) y
    corre las pruebas de aceptacion.

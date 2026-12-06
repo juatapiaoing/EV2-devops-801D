@@ -746,7 +746,7 @@ impide fusionar el pull request:
 
 | Disparador | Propósito |
 |---|---|
-| `workflow_run` del CI en `main`, terminado en verde | Desplegar cada release y cada hotfix |
+| Llamada desde el CI en push a `main`, después de publicar la imagen | Desplegar cada release y cada hotfix |
 | `workflow_dispatch` | Ejecutar el despliegue a mano |
 
 1. `Pruebas de aceptacion en Kubernetes`: descarga de Docker Hub la imagen del

@@ -223,3 +223,15 @@ jobs:
             docker push "${REPO}:${TAG}"
             echo "- Publicada \`${REPO}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
           done
+
+  # El despliegue parte solo en push a main y despues de publicar la imagen.
+  despliegue:
+    name: Despliegue continuo
+    needs: imagen
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/cd-deploy.yml
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
