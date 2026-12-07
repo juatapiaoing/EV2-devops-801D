@@ -1,103 +1,132 @@
 # ============================================================
-# CD - Despliegue continuo de ms-prestamos con Docker Compose
+# CD - Despliegue en Kubernetes
 # ============================================================
-# Se ejecuta en cada push a main (es decir, al cerrar un release o un hotfix)
-# y a mano desde la pestana Actions.
+# Lo llama el CI en cada push a main, despues de publicar la imagen
+# (o se ejecuta manualmente desde Actions).
+# No reconstruye: usa la imagen que el CI publico en Docker Hub para ese commit.
 #
-# El "entorno cloud simulado" es el propio runner de GitHub Actions: levanta
-# el stack de compose.yaml (proxy + API + MySQL) tal como correria en un
-# servidor, comprueba que funciona de punta a punta y deja registrado en el
-# resumen del run que version y que commit quedaron desplegados.
-#
-# Trazabilidad: el commit de main -> la version del pom.xml -> la imagen
-# ms-prestamos:<commit> (con version y commit grabados como etiquetas) -> el
-# despliegue registrado en Settings > Environments > produccion.
+#   aceptacion  cluster temporal (kind) + pruebas de aceptacion.
+#   produccion  produccion simulada en un cluster local, solo si la aceptacion
+#               pasa y el environment "produccion" lo permite.
 # ============================================================
-name: CD - Despliegue con Docker Compose
+name: CD - Despliegue en Kubernetes
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+      AWS_SESSION_TOKEN:
+        required: false
   workflow_dispatch:
 
-# Nunca dos despliegues a la vez.
+permissions:
+  contents: read
+
 concurrency:
   group: despliegue
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Desplegar en el entorno simulado
+  aceptacion:
+    name: Pruebas de aceptacion en Kubernetes
     runs-on: ubuntu-latest
-    # Deja el despliegue registrado en la pestana Deployments del repositorio.
-    environment: produccion
+    outputs:
+      imagen: ${{ steps.version.outputs.imagen }}
+    env:
+      DEPLOY_SHA: ${{ github.sha }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
 
     steps:
-      - name: Obtener el codigo
+      - name: Obtener el codigo del commit a desplegar
         uses: actions/checkout@v4
 
-      # La version sale del pom.xml y el commit del evento: asi la imagen queda
-      # identificada sin pasos manuales.
-      - name: Calcular version y commit
+      - name: Identificar la imagen del commit
+        id: version
         run: |
-          version=$(awk '/<artifactId>ms-prestamos<\/artifactId>/{getline; print}' pom.xml | sed -E 's/.*<version>(.*)<\/version>.*/\1/')
+          echo "DEPLOY_START=$(date +%s)" >> "$GITHUB_ENV"
+          IMAGEN="${DOCKERHUB_USERNAME}/ms-prestamos:sha-${DEPLOY_SHA::7}"
+          docker pull "$IMAGEN"
+          echo "IMAGEN=$IMAGEN" >> "$GITHUB_ENV"
+          # La salida se entrega sin el usuario: GitHub descarta salidas que contienen secretos.
+          echo "imagen=ms-prestamos:sha-${DEPLOY_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Crear el cluster temporal
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
+        with:
+          cluster_name: aceptacion
+
+      - name: Desplegar
+        run: |
+          kind load docker-image "$IMAGEN" --name aceptacion
+          bash scripts/desplegar-k8s.sh "$IMAGEN"
+
+      - name: Pruebas de aceptacion
+        run: |
+          kubectl -n ms-prestamos port-forward service/ms-prestamos 9005:80 >/tmp/port-forward.log 2>&1 &
+          curl -sS --retry 15 --retry-delay 2 --retry-all-errors -o /dev/null http://localhost:9005/actuator/health
+          bash scripts/pruebas-aceptacion.sh http://localhost:9005
+
+      - name: Diagnostico si algo falla
+        if: failure()
+        run: |
+          kubectl -n ms-prestamos get pods
+          kubectl -n ms-prestamos logs deployment/ms-prestamos --tail=100
+
+      - name: Publicar metricas de despliegue en Amazon CloudWatch
+        if: always()
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_DEFAULT_REGION: us-east-1
+          ESTADO: ${{ job.status }}
+        run: |
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || ! aws sts get-caller-identity >/dev/null 2>&1; then
+            echo "Sesion de AWS Academy no activa; se omite el envio de metricas."
+            exit 0
+          fi
+          ERROR=0
+          [ "$ESTADO" = "success" ] || ERROR=1
+          DURACION=$(( $(date +%s) - ${DEPLOY_START:-$(date +%s)} ))
+          aws cloudwatch put-metric-data --namespace "DOY0101/CICD" --metric-data \
+            "MetricName=TiempoDespliegueSegundos,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${DURACION},Unit=Seconds" \
+            "MetricName=ErroresDespliegue,Dimensions=[{Name=Proyecto,Value=ms-prestamos}],Value=${ERROR},Unit=Count"
+
+      - name: Registrar trazabilidad
+        if: always()
+        run: |
           {
-            echo "VERSION=${version}"
-            echo "GIT_SHA=${GITHUB_SHA}"
-            echo "IMAGE_TAG=${GITHUB_SHA::7}"
-          } >> "$GITHUB_ENV"
-
-      # Las credenciales se generan en cada despliegue: no viajan por el
-      # repositorio ni por los secretos.
-      - name: Generar las credenciales del despliegue
-        run: |
-          {
-            echo "DB_PASSWORD=$(openssl rand -hex 16)"
-            echo "MYSQL_ROOT_PASSWORD=$(openssl rand -hex 16)"
-          } > .env
-
-      - name: Desplegar con Docker Compose
-        run: docker compose up -d --build
-
-      - name: Verificar el despliegue
-        run: |
-          docker compose ps
-          for i in $(seq 1 24); do
-            if curl -fsS http://localhost:9005/actuator/health | grep '"status":"UP"' >/dev/null; then
-              echo "Servicio UP"
-              break
-            fi
-            [ "$i" -eq 24 ] && { echo "El servicio no respondio UP en 120 s"; exit 1; }
-            echo "Esperando al servicio... ($i/24)"
-            sleep 5
-          done
-
-          # Prueba de humo de punta a punta: proxy -> API -> MySQL.
-          inicio=$(date +%F); fin=$(date -d '+14 days' +%F)
-          curl -fsS -X POST http://localhost:9005/api/v1/prestamos \
-            -H 'Content-Type: application/json' \
-            -d "{\"codigoLibro\":\"CD-0001\",\"rutUsuario\":\"18345678-9\",\"fechaPrestamo\":\"${inicio}\",\"fechaVencimiento\":\"${fin}\"}"
-          echo
-          curl -fsS http://localhost:9005/api/v1/prestamos/usuario/18345678-9 | grep 'CD-0001' >/dev/null
-          echo "Prestamo registrado y leido desde MySQL"
-
-      - name: Registrar la trazabilidad en el resumen del run
-        run: |
-          {
-            echo "### Despliegue"
-            echo
-            echo "| | |"
-            echo "|---|---|"
-            echo "| Version | \`${VERSION}\` |"
-            echo "| Commit | \`${GIT_SHA}\` |"
-            echo "| Imagen | \`ms-prestamos:${IMAGE_TAG}\` |"
-            echo "| Version informada por la API | \`$(curl -fsS http://localhost:9005/actuator/info | grep -o '"version":"[^"]*"')\` |"
+            echo "### Aceptacion en Kubernetes"
+            echo "- Commit: \`${DEPLOY_SHA}\`"
+            echo "- Imagen: \`ms-prestamos:sha-${DEPLOY_SHA::7}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Mostrar los logs si algo fallo
-        if: failure()
-        run: docker compose logs --tail 80
+  produccion:
+    name: Desplegar en produccion simulada
+    needs: aceptacion
+    # Requiere un runner propio con acceso al cluster local. En un repositorio
+    # publico hay que encenderlo solo para desplegar.
+    if: vars.PRODUCCION_LOCAL == 'true'
+    runs-on: self-hosted
+    environment: produccion
+    steps:
+      - name: Obtener el codigo del commit a desplegar
+        uses: actions/checkout@v4
 
-      - name: Retirar el entorno
-        if: always()
-        run: docker compose down -v
+      - name: Desplegar y verificar
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGEN: ${{ needs.aceptacion.outputs.imagen }}
+        run: |
+          bash scripts/desplegar-k8s.sh "${DOCKERHUB_USERNAME}/${IMAGEN}"
+          kubectl -n ms-prestamos port-forward service/ms-prestamos 19005:80 >port-forward.log 2>&1 &
+          PF=$!
+          trap 'kill $PF' EXIT
+          curl -sS --retry 15 --retry-delay 2 --retry-all-errors -o /dev/null http://localhost:19005/actuator/health
+          bash scripts/pruebas-aceptacion.sh http://localhost:19005

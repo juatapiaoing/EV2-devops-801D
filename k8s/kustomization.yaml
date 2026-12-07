@@ -1,0 +1,10 @@
+# Despliegue de ms-prestamos en Kubernetes.
+# El Secret "ms-prestamos-db" no se versiona: ver k8s/README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ms-prestamos
+resources:
+  - namespace.yaml
+  - mysql.yaml
+  - app.yaml
+  - hpa.yaml

@@ -15,7 +15,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.5.15</version>
+        <version>4.0.10</version>
         <relativePath/>
     </parent>
 
@@ -35,18 +35,11 @@
         <mapstruct.version>1.5.5.Final</mapstruct.version>
         <lombok.version>1.18.44</lombok.version>
         <lombok-mapstruct-binding.version>0.2.0</lombok-mapstruct-binding.version>
-        <springdoc-openapi.version>2.8.17</springdoc-openapi.version>
+        <springdoc-openapi.version>3.0.3</springdoc-openapi.version>
         <mysql-connector-j.version>8.4.0</mysql-connector-j.version>
         <h2.version>2.3.232</h2.version>
         <jacoco-maven-plugin.version>0.8.13</jacoco-maven-plugin.version>
 
-        <!--
-            Versiones con parches de seguridad para dependencias que llegan a
-            traves de Spring Boot 3.5.15, cuyo BOM todavia trae versiones con
-            CVE publicados. Se pueden quitar cuando el BOM las alcance.
-        -->
-        <tomcat.version>10.1.61</tomcat.version>
-        <jackson-bom.version>2.21.8</jackson-bom.version>
 
         <!--
             SonarQube Cloud: identifican el proyecto (no son secretos; el token
@@ -74,7 +67,7 @@
         <!-- Web: controladores REST -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
         </dependency>
 
         <!-- JPA + Hibernate: persistencia de la entidad Prestamo -->
@@ -137,6 +130,18 @@
             <groupId>org.mapstruct</groupId>
             <artifactId>mapstruct</artifactId>
             <version>${mapstruct.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa-test</artifactId>
+            <scope>test</scope>
         </dependency>
 
         <!-- Testing: JUnit 5, Mockito y AssertJ -->

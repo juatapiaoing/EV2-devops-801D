@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ms-prestamos
+spec:
+  # El numero de replicas lo controla el HorizontalPodAutoscaler (hpa.yaml).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ms-prestamos
+  template:
+    metadata:
+      labels:
+        app: ms-prestamos
+        version: v1
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+      # La API no parte hasta que MySQL acepta conexiones: el Service solo
+      # enruta al pod de MySQL cuando su readinessProbe es exitosa.
+      initContainers:
+        - name: esperar-mysql
+          image: ms-prestamos:local
+          command: [sh, -c, "until nc -z -w 2 mysql 3306; do echo esperando mysql; sleep 3; done"]
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+      containers:
+        - name: app
+          # El pipeline reemplaza esta imagen por la etiqueta del commit.
+          image: ms-prestamos:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 9005
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: prod
+            - name: DB_HOST
+              value: mysql
+            - name: DB_NAME
+              value: prestamos
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef: {name: ms-prestamos-db, key: DB_USER}
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: ms-prestamos-db, key: DB_PASSWORD}
+          # startup: da tiempo al arranque; readiness: saca del balanceo un pod
+          # sin base de datos; liveness: reinicia solo si el proceso no escucha.
+          startupProbe:
+            httpGet: {path: /actuator/health, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /actuator/health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 250m, memory: 384Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ms-prestamos
+  labels:
+    app: ms-prestamos
+spec:
+  selector:
+    app: ms-prestamos
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
