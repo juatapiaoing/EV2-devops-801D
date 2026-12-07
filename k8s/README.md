@@ -53,3 +53,24 @@ kubectl -n ms-prestamos run carga --image=ms-prestamos:local --restart=Never --c
   sh -c 'for i in $(seq 1 20); do (while true; do wget -q -O /dev/null http://ms-prestamos/api/v1/prestamos; done) & done; sleep 420'
 kubectl -n ms-prestamos delete pod carga
 ```
+
+## Entorno local desechable (ahorro de disco)
+
+`scripts/entorno-local.sh` construye todo cuando se necesita y lo borra despues. Requiere
+Docker Desktop con Kubernetes activado (contexto `docker-desktop`). Desde PowerShell:
+
+```powershell
+& "C:\Program Files\Git\bin\bash.exe" scripts/entorno-local.sh levantar
+& "C:\Program Files\Git\bin\bash.exe" scripts/entorno-local.sh estado
+& "C:\Program Files\Git\bin\bash.exe" scripts/entorno-local.sh bajar
+```
+
+- `levantar`: compila la imagen desde el Dockerfile y despliega MySQL, la API, metrics-server,
+  Istio, Prometheus, Grafana y Kiali. Las descargas quedan en `~/.cache/ms-prestamos-entorno`.
+- `bajar`: elimina esos recursos, sus imagenes (tambien `mysql:8.4` si nadie la usa) y las
+  descargas. Los datos de MySQL se pierden. No borra otros proyectos.
+
+Grafana y Kiali usan los ejemplos de Istio, con acceso anonimo: sirven solo para uso local.
+
+El archivo de disco de Docker no se reduce solo despues de borrar. Para recuperar el espacio en
+Windows: cerrar Docker Desktop y ejecutar `scripts/compactar-disco-docker.ps1` como administrador.

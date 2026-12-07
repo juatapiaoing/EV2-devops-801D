@@ -1,0 +1,35 @@
+# Entrada al servicio por el ingress gateway de Istio.
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: ms-prestamos
+  namespace: ms-prestamos
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts: ["*"]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: ms-prestamos
+  namespace: ms-prestamos
+spec:
+  hosts: ["*"]
+  gateways: [ms-prestamos]
+  http:
+    - route:
+        - destination:
+            host: ms-prestamos
+            port:
+              number: 80
+      timeout: 10s
+      retries:
+        attempts: 2
+        perTryTimeout: 4s
+        retryOn: connect-failure,refused-stream,503
